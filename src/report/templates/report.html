@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>{{ snap.company_name }} — Research Report</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+
+  <!-- Header -->
+  <div class="header">
+    <div>
+      <h1>{{ snap.company_name }}</h1>
+      <div class="subtitle">
+        {{ ticker.yf_ticker }} &nbsp;|&nbsp; Exchanges: {{ ticker.exchanges }} &nbsp;|&nbsp;
+        {{ snap.sector or 'N/A' }} — {{ snap.industry or 'N/A' }}
+      </div>
+    </div>
+    <div class="meta-right">
+      <div class="price-badge">₹{{ "{:,.2f}".format(snap.current_price) if snap.current_price else "N/A" }}</div>
+      <div>Generated {{ report.generated_at }}</div>
+    </div>
+  </div>
+
+  <!-- KPI Cards -->
+  <div class="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-label">Market Cap</div>
+      <div class="kpi-value">{{ fmt_cr(snap.market_cap) }}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">52W High / Low</div>
+      <div class="kpi-value">
+        ₹{{ "{:,.0f}".format(snap.fifty_two_week_high) if snap.fifty_two_week_high else "—" }} /
+        ₹{{ "{:,.0f}".format(snap.fifty_two_week_low) if snap.fifty_two_week_low else "—" }}
+      </div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">P/E (TTM)</div>
+      <div class="kpi-value">{{ "{:.2f}".format(snap.pe_ratio) if snap.pe_ratio else "N/A" }}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">P/B Ratio</div>
+      <div class="kpi-value">{{ "{:.2f}".format(snap.pb_ratio) if snap.pb_ratio else "N/A" }}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Div Yield</div>
+      <div class="kpi-value">{{ "{:.2f}%".format(snap.dividend_yield) if snap.dividend_yield else "N/A" }}</div>
+    </div>
+  </div>
+
+  <!-- Executive Summary -->
+  <h2>Executive Summary</h2>
+  <div class="exec-box">{{ syn.executive_summary }}</div>
+
+  <!-- Price Chart -->
+  {% if charts.price_chart %}
+  <div class="chart-full">
+    <img src="{{ charts.price_chart }}" alt="1-Year Price Chart" />
+  </div>
+  {% endif %}
+
+  <!-- Company Overview -->
+  <h2>Company &amp; Products Overview</h2>
+  <p>{{ syn.company_and_products }}</p>
+
+  <!-- Financials -->
+  <h2>Financial Performance (₹ Crores)</h2>
+  <p>{{ syn.financial_health_commentary }}</p>
+
+  {% if report.market_data.annual_financials %}
+  <table>
+    <thead>
+      <tr>
+        <th>Period</th>
+        <th>Revenue</th>
+        <th>EBITDA</th>
+        <th>Net Profit</th>
+        <th>Total Assets</th>
+        <th>Total Liabilities</th>
+        <th>Total Debt</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in report.market_data.annual_financials %}
+      <tr>
+        <td>{{ row.period }}</td>
+        <td>{{ fmt_cr(row.total_revenue) }}</td>
+        <td>{{ fmt_cr(row.ebitda) }}</td>
+        <td>{{ fmt_cr(row.net_income) }}</td>
+        <td>{{ fmt_cr(row.total_assets) }}</td>
+        <td>{{ fmt_cr(row.total_liabilities) }}</td>
+        <td>{{ fmt_cr(row.total_debt) }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+
+  {% if charts.financials_chart or charts.shareholding_chart %}
+  <div class="chart-row">
+    <div class="col-left">
+      {% if charts.financials_chart %}<img src="{{ charts.financials_chart }}" alt="Revenue vs Profit" />{% endif %}
+    </div>
+    <div class="col-right">
+      {% if charts.shareholding_chart %}<img src="{{ charts.shareholding_chart }}" alt="Shareholding Pattern" />{% endif %}
+    </div>
+  </div>
+  {% endif %}
+
+  <!-- Shareholding -->
+  <h2>Shareholding Structure</h2>
+  <p>{{ syn.shareholding_insight }}</p>
+
+  <!-- Annual Report -->
+  <h2>Annual Report Highlights {% if report.annual_report.fiscal_year %}({{ report.annual_report.fiscal_year }}){% endif %}</h2>
+  <ul>
+    {% for item in syn.annual_report_highlights %}
+    <li>{{ item }}</li>
+    {% endfor %}
+  </ul>
+
+  <!-- Strengths & Risks -->
+  <div class="two-col">
+    <div>
+      <h2>Key Strengths</h2>
+      <ul>
+        {% for s in syn.key_strengths %}<li>{{ s }}</li>{% endfor %}
+      </ul>
+    </div>
+    <div>
+      <h2>Key Risks</h2>
+      <ul>
+        {% for r in syn.key_risks %}<li>{{ r }}</li>{% endfor %}
+      </ul>
+    </div>
+  </div>
+
+  <!-- News -->
+  <h2>Recent News &amp; Sentiment</h2>
+  <p>{{ syn.news_summary_and_sentiment }}</p>
+
+  {% for n in report.qualitative.news[:6] %}
+  <div class="news-item">
+    <div class="news-title">{{ n.title }}</div>
+    <div class="news-meta">{{ n.source or "News" }}{% if n.published_date %} • {{ n.published_date }}{% endif %}</div>
+  </div>
+  {% endfor %}
+
+</body>
+</html>
