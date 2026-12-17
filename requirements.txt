@@ -18,3 +18,5 @@ weasyprint
 python-dotenv
 rapidfuzz
 ddgs
+yfinance>=0.2.54
+curl_cffi
