@@ -11,6 +11,13 @@ import re
 import requests
 from bs4 import BeautifulSoup
 
+import streamlit as st
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_fetch_market_data(yf_ticker: str, company_name: str | None = None):
+    return fetch_market_data(yf_ticker, company_name)
+
+
 _SCREENER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
