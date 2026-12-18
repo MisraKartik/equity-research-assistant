@@ -18,6 +18,51 @@ def cached_fetch_market_data(yf_ticker: str, company_name: str | None = None):
     return fetch_market_data(yf_ticker, company_name)
 
 
+from curl_cffi import requests as cf_requests
+
+
+def _fetch_chart_fallback(yf_ticker: str) -> tuple[dict, list[PricePoint]]:
+    """Fetch price, 52W range, and 1Y history without needing a Yahoo crumb."""
+    meta_out: dict = {}
+    history: list[PricePoint] = []
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{yf_ticker}?range=1y&interval=1d"
+    try:
+        resp = cf_requests.get(url, impersonate="chrome", timeout=12)
+        if resp.status_code != 200:
+            return meta_out, history
+        data = resp.json()
+        result = (data.get("chart", {}).get("result") or [None])[0]
+        if not result:
+            return meta_out, history
+
+        meta = result.get("meta", {})
+        meta_out = {
+            "current_price": _safe_float(meta.get("regularMarketPrice")),
+            "previous_close": _safe_float(meta.get("chartPreviousClose") or meta.get("previousClose")),
+            "fifty_two_week_high": _safe_float(meta.get("fiftyTwoWeekHigh")),
+            "fifty_two_week_low": _safe_float(meta.get("fiftyTwoWeekLow")),
+            "currency": meta.get("currency", "INR"),
+        }
+
+        timestamps = result.get("timestamp") or []
+        quote = (result.get("indicators", {}).get("quote") or [{}])[0]
+        closes = quote.get("close") or []
+        volumes = quote.get("volume") or []
+
+        for ts, c, v in zip(timestamps, closes, volumes):
+            c_val = _safe_float(c)
+            if c_val is None:
+                continue
+            dt_str = pd.to_datetime(ts, unit="s").strftime("%Y-%m-%d")
+            history.append(
+                PricePoint(date=dt_str, close=c_val, volume=int(v) if v is not None else None)
+            )
+    except Exception:
+        pass
+    return meta_out, history
+
+
+
 _SCREENER_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
