@@ -101,11 +101,14 @@ def _fetch_screener_ratios(yf_ticker: str) -> dict[str, Optional[float]]:
     """Grab Face Value, Book Value, ROE, and Industry P/E from Screener.in if available."""
     sym = yf_ticker.upper().replace(".NS", "").replace(".BO", "").strip()
     out: dict[str, Optional[float]] = {
+        "market_cap": None,
+        "pe_ratio": None,
+        "dividend_yield": None,
         "face_value": None,
         "book_value": None,
         "roe": None,
-        "industry_pe": None,
-    }
+        "industry_pe": None,}
+
     if not sym:
         return out
 
@@ -134,7 +137,13 @@ def _fetch_screener_ratios(yf_ticker: str) -> dict[str, Optional[float]]:
                     continue
                 num = round(float(m.group(0)), 2)
 
-                if "face value" in label:
+                if "market cap" in label:
+                    out["market_cap"] = round(num * 1e7, 2)  # Screener shows ₹ Cr
+                elif "stock p/e" in label or label == "p/e":
+                    out["pe_ratio"] = num
+                elif "dividend yield" in label:
+                    out["dividend_yield"] = num
+                elif "face value" in label:
                     out["face_value"] = num
                 elif "book value" in label:
                     out["book_value"] = num
@@ -142,6 +151,7 @@ def _fetch_screener_ratios(yf_ticker: str) -> dict[str, Optional[float]]:
                     out["roe"] = num
                 elif "industry pe" in label or "industry p/e" in label:
                     out["industry_pe"] = num
+
 
             if any(v is not None for v in out.values()):
                 return out
