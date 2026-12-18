@@ -1,24 +1,59 @@
 import math
+import re
 import time
 from typing import Optional
 
 import pandas as pd
+import requests
+import streamlit as st
 import yfinance as yf
+from bs4 import BeautifulSoup
+from curl_cffi import requests as cf_requests
 
 from src.schemas import AnnualFinancialRow, MarketDataBundle, PricePoint, StockSnapshot
 
-import re
-import requests
-from bs4 import BeautifulSoup
+_SCREENER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/125.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
 
-import streamlit as st
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def cached_fetch_market_data(yf_ticker: str, company_name: str | None = None):
-    return fetch_market_data(yf_ticker, company_name)
+def _safe_float(val) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+        return None if (math.isnan(f) or math.isinf(f)) else round(f, 2)
+    except (TypeError, ValueError):
+        return None
 
 
-from curl_cffi import requests as cf_requests
+def _pick_value(df: pd.DataFrame, col, candidates: list[str]) -> Optional[float]:
+    """Return the first matching row value from a yfinance financial statement."""
+    if df is None or df.empty or col not in df.columns:
+        return None
+    for name in candidates:
+        if name in df.index:
+            val = _safe_float(df.loc[name, col])
+            if val is not None:
+                return val
+    return None
+
+
+def _fetch_with_retry(fn, retries: int = 2, delay: float = 1.0):
+    last_err = None
+    for attempt in range(retries):
+        try:
+            return fn()
+        except Exception as exc:
+            last_err = exc
+            if attempt < retries - 1:
+                time.sleep(delay * (2 ** attempt))
+    raise RuntimeError(f"yfinance request failed after {retries} attempts: {last_err}")
 
 
 def _fetch_chart_fallback(yf_ticker: str) -> tuple[dict, list[PricePoint]]:
@@ -60,17 +95,6 @@ def _fetch_chart_fallback(yf_ticker: str) -> tuple[dict, list[PricePoint]]:
     except Exception:
         pass
     return meta_out, history
-
-
-
-_SCREENER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/125.0.0.0 Safari/537.36"
-    ),
-    "Accept-Language": "en-US,en;q=0.9",
-}
 
 
 def _fetch_screener_ratios(yf_ticker: str) -> dict[str, Optional[float]]:
@@ -127,56 +151,44 @@ def _fetch_screener_ratios(yf_ticker: str) -> dict[str, Optional[float]]:
     return out
 
 
-def _safe_float(val) -> Optional[float]:
-    if val is None:
-        return None
-    try:
-        f = float(val)
-        return None if (math.isnan(f) or math.isinf(f)) else round(f, 2)
-    except (TypeError, ValueError):
-        return None
-
-
-def _pick_value(df: pd.DataFrame, col, candidates: list[str]) -> Optional[float]:
-    """Return the first matching row value from a yfinance financial statement."""
-    if df is None or df.empty or col not in df.columns:
-        return None
-    for name in candidates:
-        if name in df.index:
-            val = _safe_float(df.loc[name, col])
-            if val is not None:
-                return val
-    return None
-
-
-def _fetch_with_retry(fn, retries: int = 3, delay: float = 1.5):
-    last_err = None
-    for attempt in range(retries):
-        try:
-            return fn()
-        except Exception as exc:
-            last_err = exc
-            if attempt < retries - 1:
-                time.sleep(delay * (2 ** attempt))
-    raise RuntimeError(f"yfinance request failed after {retries} attempts: {last_err}")
+@st.cache_data(ttl=3600, show_spinner=False)
+def cached_fetch_market_data(yf_ticker: str, company_name: Optional[str] = None) -> MarketDataBundle:
+    return fetch_market_data(yf_ticker, company_name)
 
 
 def fetch_market_data(yf_ticker: str, company_name: Optional[str] = None) -> MarketDataBundle:
     """Fetch snapshot, annual P&L/Balance Sheet, and 1Y price history for an NSE/BSE ticker."""
     ticker = yf.Ticker(yf_ticker)
 
-    # 1. Info / Snapshot
-    info = _fetch_with_retry(lambda: ticker.info or {})
+    # 1. Info / Snapshot (safe against 401/429 rate limits)
+    info: dict = {}
+    try:
+        info = _fetch_with_retry(lambda: ticker.info or {}, retries=2, delay=1.0)
+    except Exception:
+        info = {}
 
     div_yield_raw = info.get("dividendYield")
-    # yfinance sometimes returns dividendYield already as a percentage or as a decimal
     div_yield = None
     if div_yield_raw is not None:
         val = _safe_float(div_yield_raw)
         if val is not None:
-         div_yield = round(val * 100, 2) if val < 0.25 else round(val, 2)
+            div_yield = round(val * 100, 2) if val < 0.25 else round(val, 2)
 
     screener_extra = _fetch_screener_ratios(yf_ticker)
+
+    current_price = _safe_float(info.get("currentPrice") or info.get("regularMarketPrice"))
+    previous_close = _safe_float(info.get("previousClose"))
+    high_52w = _safe_float(info.get("fiftyTwoWeekHigh"))
+    low_52w = _safe_float(info.get("fiftyTwoWeekLow"))
+
+    # Crumb-free fallback for live/delayed price, 52W range & 1Y history
+    chart_meta, chart_history = ({}, [])
+    if current_price is None:
+        chart_meta, chart_history = _fetch_chart_fallback(yf_ticker)
+        current_price = chart_meta.get("current_price")
+        previous_close = previous_close or chart_meta.get("previous_close")
+        high_52w = high_52w or chart_meta.get("fifty_two_week_high")
+        low_52w = low_52w or chart_meta.get("fifty_two_week_low")
 
     # yfinance reports debtToEquity as a percentage (e.g., 10.52 means 0.11x)
     dte_raw = _safe_float(info.get("debtToEquity"))
@@ -192,12 +204,12 @@ def fetch_market_data(yf_ticker: str, company_name: Optional[str] = None) -> Mar
     snapshot = StockSnapshot(
         yf_ticker=yf_ticker,
         company_name=company_name or info.get("longName") or info.get("shortName") or yf_ticker,
-        currency=info.get("currency", "INR"),
-        current_price=_safe_float(info.get("currentPrice") or info.get("regularMarketPrice")),
-        previous_close=_safe_float(info.get("previousClose")),
+        currency=info.get("currency") or chart_meta.get("currency", "INR"),
+        current_price=current_price,
+        previous_close=previous_close,
         market_cap=_safe_float(info.get("marketCap")),
-        fifty_two_week_high=_safe_float(info.get("fiftyTwoWeekHigh")),
-        fifty_two_week_low=_safe_float(info.get("fiftyTwoWeekLow")),
+        fifty_two_week_high=high_52w,
+        fifty_two_week_low=low_52w,
         pe_ratio=_safe_float(info.get("trailingPE")),
         forward_pe=_safe_float(info.get("forwardPE")),
         pb_ratio=_safe_float(info.get("priceToBook")),
@@ -207,7 +219,7 @@ def fetch_market_data(yf_ticker: str, company_name: Optional[str] = None) -> Mar
         industry=info.get("industry"),
         website=info.get("website"),
         business_summary=info.get("longBusinessSummary"),
-                industry_pe=screener_extra["industry_pe"],
+        industry_pe=screener_extra["industry_pe"],
         debt_to_equity=debt_to_equity,
         roe=roe,
         eps=eps,
@@ -215,9 +227,18 @@ def fetch_market_data(yf_ticker: str, company_name: Optional[str] = None) -> Mar
         face_value=screener_extra["face_value"],
     )
 
-    # 2. Annual Income Statement (P&L) & Balance Sheet
-    income_df = _fetch_with_retry(lambda: ticker.income_stmt)
-    balance_df = _fetch_with_retry(lambda: ticker.balance_sheet)
+    # 2. Annual Income Statement (P&L) & Balance Sheet (safe against 401/429)
+    income_df = None
+    balance_df = None
+    try:
+        income_df = _fetch_with_retry(lambda: ticker.income_stmt, retries=2, delay=1.0)
+    except Exception:
+        income_df = None
+
+    try:
+        balance_df = _fetch_with_retry(lambda: ticker.balance_sheet, retries=2, delay=1.0)
+    except Exception:
+        balance_df = None
 
     all_cols = set()
     if income_df is not None and not income_df.empty:
@@ -225,7 +246,6 @@ def fetch_market_data(yf_ticker: str, company_name: Optional[str] = None) -> Mar
     if balance_df is not None and not balance_df.empty:
         all_cols.update(balance_df.columns)
 
-    # Sort most recent period first
     sorted_cols = sorted(all_cols, reverse=True)
     financials: list[AnnualFinancialRow] = []
 
@@ -277,33 +297,35 @@ def fetch_market_data(yf_ticker: str, company_name: Optional[str] = None) -> Mar
             ),
             retained_earnings=_pick_value(balance_df, col, ["Retained Earnings"]),
         )
-
         financials.append(row)
 
-    # 3. 1-Year Daily Price History
-    hist = _fetch_with_retry(lambda: ticker.history(period="1y"))
-    price_history: list[PricePoint] = []
-    if hist is not None and not hist.empty:
-        hist = hist.copy()
-        hist.index = hist.index.tz_localize(None)
-        for dt, r in hist.iterrows():
-            close_val = _safe_float(r.get("Close"))
-            if close_val is None:
-                continue
-            price_history.append(
-                PricePoint(
-                    date=dt.strftime("%Y-%m-%d"),
-                    close=close_val,
-                    volume=int(r["Volume"]) if pd.notna(r.get("Volume")) else None,
-                )
-            )
+    # 3. 1-Year Daily Price History (reuse crumb-free chart fallback first)
+    price_history = chart_history
+    if not price_history:
+        try:
+            hist = _fetch_with_retry(lambda: ticker.history(period="1y"), retries=2, delay=1.0)
+            if hist is not None and not hist.empty:
+                hist = hist.copy()
+                hist.index = hist.index.tz_localize(None)
+                for dt, r in hist.iterrows():
+                    close_val = _safe_float(r.get("Close"))
+                    if close_val is None:
+                        continue
+                    price_history.append(
+                        PricePoint(
+                            date=dt.strftime("%Y-%m-%d"),
+                            close=close_val,
+                            volume=int(r["Volume"]) if pd.notna(r.get("Volume")) else None,
+                        )
+                    )
+        except Exception:
+            pass
 
     return MarketDataBundle(
         snapshot=snapshot.model_dump(),
         annual_financials=[row.model_dump() for row in financials],
         price_history_1y=[pt.model_dump() for pt in price_history],
     )
-
 
 
 if __name__ == "__main__":
@@ -321,3 +343,4 @@ if __name__ == "__main__":
     for yr in bundle.annual_financials:
         print(yr.model_dump())
     print(f"\n=== 1Y PRICE POINTS: {len(bundle.price_history_1y)} ===")
+
