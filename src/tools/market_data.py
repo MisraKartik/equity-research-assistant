@@ -1,3 +1,4 @@
+import logging
 import math
 import re
 import time
@@ -11,6 +12,8 @@ from bs4 import BeautifulSoup
 from curl_cffi import requests as cf_requests
 
 from src.schemas import AnnualFinancialRow, MarketDataBundle, PricePoint, StockSnapshot
+
+logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 _SCREENER_HEADERS = {
     "User-Agent": (
@@ -71,14 +74,6 @@ def _fetch_chart_fallback(yf_ticker: str) -> tuple[dict, list[PricePoint]]:
             return meta_out, history
 
         meta = result.get("meta", {})
-        meta_out = {
-            "current_price": _safe_float(meta.get("regularMarketPrice")),
-            "previous_close": _safe_float(meta.get("chartPreviousClose") or meta.get("previousClose")),
-            "fifty_two_week_high": _safe_float(meta.get("fiftyTwoWeekHigh")),
-            "fifty_two_week_low": _safe_float(meta.get("fiftyTwoWeekLow")),
-            "currency": meta.get("currency", "INR"),
-        }
-
         timestamps = result.get("timestamp") or []
         quote = (result.get("indicators", {}).get("quote") or [{}])[0]
         closes = quote.get("close") or []
@@ -92,13 +87,26 @@ def _fetch_chart_fallback(yf_ticker: str) -> tuple[dict, list[PricePoint]]:
             history.append(
                 PricePoint(date=dt_str, close=c_val, volume=int(v) if v is not None else None)
             )
+
+        prev_close = (
+            history[-2].close
+            if len(history) >= 2
+            else _safe_float(meta.get("previousClose"))
+        )
+        meta_out = {
+            "current_price": _safe_float(meta.get("regularMarketPrice")),
+            "previous_close": prev_close,
+            "fifty_two_week_high": _safe_float(meta.get("fiftyTwoWeekHigh")),
+            "fifty_two_week_low": _safe_float(meta.get("fiftyTwoWeekLow")),
+            "currency": meta.get("currency", "INR"),
+        }
     except Exception:
         pass
     return meta_out, history
 
 
 def _fetch_screener_ratios(yf_ticker: str) -> dict[str, Optional[float]]:
-    """Grab Face Value, Book Value, ROE, and Industry P/E from Screener.in if available."""
+    """Grab key fundamentals from Screener.in if available."""
     sym = yf_ticker.upper().replace(".NS", "").replace(".BO", "").strip()
     out: dict[str, Optional[float]] = {
         "market_cap": None,
@@ -107,8 +115,8 @@ def _fetch_screener_ratios(yf_ticker: str) -> dict[str, Optional[float]]:
         "face_value": None,
         "book_value": None,
         "roe": None,
-        "industry_pe": None,}
-
+        "industry_pe": None,
+    }
     if not sym:
         return out
 
@@ -152,7 +160,6 @@ def _fetch_screener_ratios(yf_ticker: str) -> dict[str, Optional[float]]:
                 elif "industry pe" in label or "industry p/e" in label:
                     out["industry_pe"] = num
 
-
             if any(v is not None for v in out.values()):
                 return out
         except Exception:
@@ -173,7 +180,7 @@ def fetch_market_data(yf_ticker: str, company_name: Optional[str] = None) -> Mar
     # 1. Info / Snapshot (safe against 401/429 rate limits)
     info: dict = {}
     try:
-        info = _fetch_with_retry(lambda: ticker.info or {}, retries=2, delay=1.0)
+        info = _fetch_with_retry(lambda: ticker.info or {}, retries=1, delay=0.5)
     except Exception:
         info = {}
 
@@ -200,6 +207,21 @@ def fetch_market_data(yf_ticker: str, company_name: Optional[str] = None) -> Mar
         high_52w = high_52w or chart_meta.get("fifty_two_week_high")
         low_52w = low_52w or chart_meta.get("fifty_two_week_low")
 
+    # Screener.in fallbacks when Yahoo is blocked
+    market_cap = _safe_float(info.get("marketCap")) or screener_extra["market_cap"]
+    pe_ratio = _safe_float(info.get("trailingPE")) or screener_extra["pe_ratio"]
+    div_yield = div_yield if div_yield is not None else screener_extra["dividend_yield"]
+    book_value = _safe_float(info.get("bookValue")) or screener_extra["book_value"]
+
+    # Derive P/B and EPS when Yahoo is blocked
+    pb_ratio = _safe_float(info.get("priceToBook"))
+    if pb_ratio is None and current_price is not None and book_value not in (None, 0):
+        pb_ratio = round(current_price / book_value, 2)
+
+    eps = _safe_float(info.get("trailingEps"))
+    if eps is None and current_price is not None and pe_ratio not in (None, 0):
+        eps = round(current_price / pe_ratio, 2)
+
     # yfinance reports debtToEquity as a percentage (e.g., 10.52 means 0.11x)
     dte_raw = _safe_float(info.get("debtToEquity"))
     debt_to_equity = round(dte_raw / 100, 2) if dte_raw is not None else None
@@ -208,21 +230,18 @@ def fetch_market_data(yf_ticker: str, company_name: Optional[str] = None) -> Mar
     roe_raw = _safe_float(info.get("returnOnEquity"))
     roe = round(roe_raw * 100, 2) if roe_raw is not None else screener_extra["roe"]
 
-    book_value = _safe_float(info.get("bookValue")) or screener_extra["book_value"]
-    eps = _safe_float(info.get("trailingEps"))
-
     snapshot = StockSnapshot(
         yf_ticker=yf_ticker,
         company_name=company_name or info.get("longName") or info.get("shortName") or yf_ticker,
         currency=info.get("currency") or chart_meta.get("currency", "INR"),
         current_price=current_price,
         previous_close=previous_close,
-        market_cap=_safe_float(info.get("marketCap")),
+        market_cap=market_cap,
         fifty_two_week_high=high_52w,
         fifty_two_week_low=low_52w,
-        pe_ratio=_safe_float(info.get("trailingPE")),
+        pe_ratio=pe_ratio,
         forward_pe=_safe_float(info.get("forwardPE")),
-        pb_ratio=_safe_float(info.get("priceToBook")),
+        pb_ratio=pb_ratio,
         dividend_yield=div_yield,
         beta=_safe_float(info.get("beta")),
         sector=info.get("sector"),
@@ -241,12 +260,12 @@ def fetch_market_data(yf_ticker: str, company_name: Optional[str] = None) -> Mar
     income_df = None
     balance_df = None
     try:
-        income_df = _fetch_with_retry(lambda: ticker.income_stmt, retries=2, delay=1.0)
+        income_df = _fetch_with_retry(lambda: ticker.income_stmt, retries=1, delay=0.5)
     except Exception:
         income_df = None
 
     try:
-        balance_df = _fetch_with_retry(lambda: ticker.balance_sheet, retries=2, delay=1.0)
+        balance_df = _fetch_with_retry(lambda: ticker.balance_sheet, retries=1, delay=0.5)
     except Exception:
         balance_df = None
 
@@ -313,7 +332,7 @@ def fetch_market_data(yf_ticker: str, company_name: Optional[str] = None) -> Mar
     price_history = chart_history
     if not price_history:
         try:
-            hist = _fetch_with_retry(lambda: ticker.history(period="1y"), retries=2, delay=1.0)
+            hist = _fetch_with_retry(lambda: ticker.history(period="1y"), retries=1, delay=0.5)
             if hist is not None and not hist.empty:
                 hist = hist.copy()
                 hist.index = hist.index.tz_localize(None)
@@ -353,4 +372,3 @@ if __name__ == "__main__":
     for yr in bundle.annual_financials:
         print(yr.model_dump())
     print(f"\n=== 1Y PRICE POINTS: {len(bundle.price_history_1y)} ===")
-
